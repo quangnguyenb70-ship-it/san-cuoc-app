@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -15,6 +16,7 @@ import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -52,7 +54,6 @@ class ScreenScanService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        startForeground(1, buildNotification())
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
         val metrics = DisplayMetrics()
@@ -60,17 +61,37 @@ class ScreenScanService : Service() {
         windowManager?.defaultDisplay?.getRealMetrics(metrics)
         screenWidth = metrics.widthPixels
         screenHeight = metrics.heightPixels
-
-        addFloatingButton()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(1, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        } else {
+            startForeground(1, buildNotification())
+        }
+
+        if (floatBtn == null) {
+            addFloatingButton()
+        }
+
         val resultCode = intent?.getIntExtra("resultCode", Activity.RESULT_CANCELED) ?: Activity.RESULT_CANCELED
         @Suppress("DEPRECATION")
         val data = intent?.getParcelableExtra<Intent>("data")
         if (resultCode == Activity.RESULT_OK && data != null && mediaProjection == null) {
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             mediaProjection = mpm.getMediaProjection(resultCode, data)
+
+            // Bắt buộc trên Android 14+ trước khi tạo VirtualDisplay
+            mediaProjection?.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() {
+                    super.onStop()
+                    isRunning = false
+                    handler.removeCallbacksAndMessages(null)
+                    virtualDisplay?.release()
+                    virtualDisplay = null
+                }
+            }, handler)
+
             imageReader = ImageReader.newInstance(screenWidth, screenHeight, PixelFormat.RGBA_8888, 2)
             virtualDisplay = mediaProjection?.createVirtualDisplay(
                 "SanCuocDisplay",
@@ -123,12 +144,17 @@ class ScreenScanService : Service() {
             if (!isBusy) {
                 captureAndRecognize()
             }
-            handler.postDelayed(this, 3000L) // Vuốt / quét mỗi 3 giây
+            handler.postDelayed(this, 3000L)
         }
     }
 
     private fun captureAndRecognize() {
-        val image = imageReader?.acquireLatestImage() ?: return
+        val image = try {
+            imageReader?.acquireLatestImage()
+        } catch (e: Exception) {
+            null
+        } ?: return
+
         isBusy = true
         try {
             val plane = image.planes[0]
@@ -177,12 +203,10 @@ class ScreenScanService : Service() {
                     }
                 }
             }
-            // Không thấy giá ngon -> vuốt xuống tìm tiếp
             if (scrollCount < 4) {
                 scrollCount++
                 acc.swipe(screenWidth * 0.5f, screenHeight * 0.75f, screenWidth * 0.5f, screenHeight * 0.30f, 350L)
             } else {
-                // Hết trang -> kéo ngược về đỉnh tải lại
                 scrollCount = 0
                 acc.swipe(screenWidth * 0.5f, screenHeight * 0.25f, screenWidth * 0.5f, screenHeight * 0.85f, 450L)
             }
@@ -233,7 +257,9 @@ class ScreenScanService : Service() {
         super.onDestroy()
         isRunning = false
         handler.removeCallbacksAndMessages(null)
-        floatBtn?.let { windowManager?.removeView(it) }
+        try {
+            floatBtn?.let { windowManager?.removeView(it) }
+        } catch (_: Exception) {}
         virtualDisplay?.release()
         mediaProjection?.stop()
     }
